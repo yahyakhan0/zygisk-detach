@@ -48,9 +48,14 @@ def main() -> None:
     data = json.loads(update_path.read_text(encoding="utf-8"))
     data["version"] = version
     data["versionCode"] = version_code
+    base_url = data["zipUrl"].rsplit("/", 1)[0]
+    data["zipUrl"] = f"{base_url}/zygisk-detach-miuix-webui-{version}.zip"
     update_path.write_text(json.dumps(data, indent="\t") + "\n", encoding="utf-8")
 
-    print(f"Synced metadata: version={version}, versionCode={version_code}")
+    print(
+        f"Synced metadata: version={version}, versionCode={version_code}, "
+        f"zipUrl={data['zipUrl']}"
+    )
 
 
 if __name__ == "__main__":

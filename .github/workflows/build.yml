@@ -197,33 +197,46 @@ jobs:
             chmod 755 "module/bin/$arch/detach"
           done
 
-      - name: Package flashable module zip
+      - name: Determine build metadata
+        id: meta
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          rm -f zygisk-detach.zip
+          VERSION=$(grep '^version=' module/module.prop | head -n1 | cut -d= -f2- | tr -d '\r')
+          if [ -z "$VERSION" ]; then
+            echo "Failed to determine version from module/module.prop" >&2
+            exit 1
+          fi
+          if [[ "$REF" == refs/tags/* ]]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$VERSION"
+          fi
+          ZIP_NAME="zygisk-detach-miuix-webui-${VERSION}.zip"
+          SHA=$(git rev-parse HEAD)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Package flashable module zip
+        env:
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+        run: |
+          set -euo pipefail
+          rm -f "$ZIP_NAME"
           chmod 755 module/customize.sh module/post-fs-data.sh module/META-INF/com/google/android/update-binary
-          (cd module && zip -r9 "$GITHUB_WORKSPACE/zygisk-detach.zip" .)
-          unzip -l zygisk-detach.zip
+          (cd module && zip -r9 "$GITHUB_WORKSPACE/$ZIP_NAME" .)
+          unzip -l "$ZIP_NAME"
 
       - name: Upload flashable zip artifact
         uses: actions/upload-artifact@v7
         with:
-          path: zygisk-detach.zip
+          path: ${{ steps.meta.outputs.zip_name }}
           archive: false
           overwrite: true
-
-      - name: Determine release metadata
-        id: meta
-        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.create_release }}
-        run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            TAG="${{ github.ref_name }}"
-          else
-            TAG=$(grep '^version=' module/module.prop | cut -d= -f2- | tr -d '\r')
-          fi
-          SHA=$(git rev-parse HEAD)
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
       - name: Sync release tag to built commit
         if: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.create_release }}
@@ -238,8 +251,8 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: zygisk-detach ${{ steps.meta.outputs.tag }}
-          files: zygisk-detach.zip
+          name: zygisk-detach MIUix WebUI ${{ steps.meta.outputs.version }}
+          files: ${{ steps.meta.outputs.zip_name }}
           overwrite_files: true
           fail_on_unmatched_files: true
           generate_release_notes: true

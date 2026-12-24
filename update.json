@@ -1,6 +1,6 @@
 {
 	"version": "v1.24.0",
 	"versionCode": 35,
-	"zipUrl": "https://github.com/j-hc/zygisk-detach/releases/latest/download/zygisk-detach-v1.24.0.zip",
-	"changelog": "https://raw.githubusercontent.com/j-hc/zygisk-detach/master/README.md"
+	"zipUrl": "https://github.com/yahyakhan0/zygisk-detach/releases/latest/download/zygisk-detach.zip",
+	"changelog": "https://raw.githubusercontent.com/yahyakhan0/zygisk-detach/master/README.md"
 }

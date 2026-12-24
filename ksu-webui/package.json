@@ -1,8 +1,8 @@
 {
   "name": "ksu-webui",
   "version": "1.0.1",
-  "author": "j-hc",
+  "author": "yahyakhan0",
   "scripts": {
-    "build": "mkdir -p ../module/webroot && cp -f src/index.html src/miuix.css src/liquid.js ../module/webroot/"
+    "build": "rm -rf ../module/webroot && mkdir -p ../module/webroot && cp -f src/index.html src/miuix.css src/liquid.js ../module/webroot/"
   }
 }

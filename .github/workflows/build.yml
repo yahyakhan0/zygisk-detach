@@ -1,0 +1,246 @@
+name: Build zygisk-detach
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: Create or update GitHub Release
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+  workflow_call:
+    inputs:
+      create_release:
+        description: Create or update GitHub Release
+        type: boolean
+        default: false
+      ref:
+        description: Git ref or commit SHA to check out
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Setup Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27d
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: nightly
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Build MIUix WebUI
+        working-directory: ksu-webui
+        run: npm run build
+
+      - name: Build Zygisk shared libraries
+        run: |
+          set -euo pipefail
+          NDK="${{ steps.ndk.outputs.ndk-path }}"
+          MK_DIR="$RUNNER_TEMP/zygisk_mk"
+          mkdir -p "$MK_DIR"
+
+          cat <<'EOF' > "$MK_DIR/Android.mk"
+          LOCAL_PATH := $(ZYGISK_JNI_DIR)
+
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := module
+          LOCAL_SRC_FILES := $(patsubst $(LOCAL_PATH)/%,%,$(wildcard $(LOCAL_PATH)/*.cpp))
+          LOCAL_LDLIBS := -llog
+          LOCAL_CPPFLAGS := -std=c++20 -O3 -fvisibility=hidden -fvisibility-inlines-hidden -fno-exceptions -fno-rtti
+          include $(BUILD_SHARED_LIBRARY)
+          EOF
+
+          cat <<'EOF' > "$MK_DIR/Application.mk"
+          APP_ABI := arm64-v8a armeabi-v7a x86 x86_64
+          APP_PLATFORM := android-21
+          APP_STL := none
+          EOF
+
+          "$NDK/ndk-build" \
+            ZYGISK_JNI_DIR="$PWD/zygisk/jni" \
+            NDK_PROJECT_PATH="$RUNNER_TEMP/zygisk_build" \
+            APP_BUILD_SCRIPT="$MK_DIR/Android.mk" \
+            NDK_APPLICATION_MK="$MK_DIR/Application.mk" \
+            NDK_LIBS_OUT="$RUNNER_TEMP/zygisk_libs" \
+            NDK_OUT="$RUNNER_TEMP/zygisk_obj" \
+            -j"$(nproc)"
+
+          rm -rf module/zygisk
+          mkdir -p module/zygisk
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            cp -f "$RUNNER_TEMP/zygisk_libs/$abi/libmodule.so" "module/zygisk/$abi.so"
+            chmod 644 "module/zygisk/$abi.so"
+          done
+
+      - name: Build ksu_profile binaries
+        run: |
+          set -euo pipefail
+          if ! grep -q 'ksu_profile' module/customize.sh; then
+            echo "module/customize.sh no longer references ksu_profile; skipping."
+            exit 0
+          fi
+
+          NDK="${{ steps.ndk.outputs.ndk-path }}"
+          KSU_DIR="$RUNNER_TEMP/ksu_profile"
+          MK_DIR="$RUNNER_TEMP/ksu_profile_mk"
+          rm -rf "$KSU_DIR" "$MK_DIR"
+          mkdir -p "$MK_DIR"
+
+          git clone --depth 1 https://github.com/j-hc/ksu_profile.git "$KSU_DIR"
+
+          cat <<'EOF' > "$MK_DIR/Android.mk"
+          LOCAL_PATH := $(KSU_PROFILE_JNI_DIR)
+
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := ksu_profile
+          LOCAL_SRC_FILES := ksu_profile.c
+          LOCAL_CFLAGS := -O3
+          include $(BUILD_EXECUTABLE)
+          EOF
+
+          cat <<'EOF' > "$MK_DIR/Application.mk"
+          APP_ABI := arm64-v8a armeabi-v7a x86 x86_64
+          APP_PLATFORM := android-21
+          EOF
+
+          "$NDK/ndk-build" \
+            KSU_PROFILE_JNI_DIR="$KSU_DIR/jni" \
+            NDK_PROJECT_PATH="$RUNNER_TEMP/ksu_profile_build" \
+            APP_BUILD_SCRIPT="$MK_DIR/Android.mk" \
+            NDK_APPLICATION_MK="$MK_DIR/Application.mk" \
+            NDK_LIBS_OUT="$RUNNER_TEMP/ksu_profile_libs" \
+            NDK_OUT="$RUNNER_TEMP/ksu_profile_obj" \
+            -j"$(nproc)"
+
+          declare -A ABI_ARCH=(
+            [arm64-v8a]=arm64
+            [armeabi-v7a]=arm
+            [x86]=x86
+            [x86_64]=x64
+          )
+
+          for abi in "${!ABI_ARCH[@]}"; do
+            arch="${ABI_ARCH[$abi]}"
+            mkdir -p "module/bin/$arch"
+            cp -f "$RUNNER_TEMP/ksu_profile_libs/$abi/ksu_profile" "module/bin/$arch/ksu_profile"
+            chmod 755 "module/bin/$arch/ksu_profile"
+          done
+
+      - name: Build Rust CLI binaries
+        run: |
+          set -euo pipefail
+          NDK="${{ steps.ndk.outputs.ndk-path }}"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export CARGO_TARGET_I686_LINUX_ANDROID_LINKER="$TOOLCHAIN/i686-linux-android24-clang"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/x86_64-linux-android24-clang"
+
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export CC_i686_linux_android="$TOOLCHAIN/i686-linux-android24-clang"
+          export CC_x86_64_linux_android="$TOOLCHAIN/x86_64-linux-android24-clang"
+
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
+          export AR_i686_linux_android="$TOOLCHAIN/llvm-ar"
+          export AR_x86_64_linux_android="$TOOLCHAIN/llvm-ar"
+
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+          PROFILE="release"
+          if grep -q '^\[profile\.release-pr\]' cli/Cargo.toml; then
+            PROFILE="release-pr"
+          fi
+
+          declare -A RUST_ARCH=(
+            [aarch64-linux-android]=arm64
+            [armv7-linux-androideabi]=arm
+            [i686-linux-android]=x86
+            [x86_64-linux-android]=x64
+          )
+
+          for triple in "${!RUST_ARCH[@]}"; do
+            arch="${RUST_ARCH[$triple]}"
+            cargo build --manifest-path cli/Cargo.toml --profile "$PROFILE" --target "$triple"
+            bin_path="cli/target/$triple/$PROFILE/cli"
+            if [ ! -f "$bin_path" ] && [ -f "cli/target/$triple/$PROFILE/detach" ]; then
+              bin_path="cli/target/$triple/$PROFILE/detach"
+            fi
+            mkdir -p "module/bin/$arch"
+            cp -f "$bin_path" "module/bin/$arch/detach"
+            chmod 755 "module/bin/$arch/detach"
+          done
+
+      - name: Package flashable module zip
+        run: |
+          set -euo pipefail
+          rm -f zygisk-detach.zip
+          chmod 755 module/customize.sh module/post-fs-data.sh module/META-INF/com/google/android/update-binary
+          (cd module && zip -r9 "$GITHUB_WORKSPACE/zygisk-detach.zip" .)
+          unzip -l zygisk-detach.zip
+
+      - name: Upload flashable zip artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: zygisk-detach.zip
+          archive: false
+          overwrite: true
+
+      - name: Determine release metadata
+        id: meta
+        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.create_release }}
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG=$(grep '^version=' module/module.prop | cut -d= -f2- | tr -d '\r')
+          fi
+          SHA=$(git rev-parse HEAD)
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Sync release tag to built commit
+        if: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.create_release }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "${{ steps.meta.outputs.tag }}" "${{ steps.meta.outputs.sha }}"
+          git push -f origin "refs/tags/${{ steps.meta.outputs.tag }}"
+
+      - name: Publish GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.create_release }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: zygisk-detach ${{ steps.meta.outputs.tag }}
+          files: zygisk-detach.zip
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          make_latest: 'true'

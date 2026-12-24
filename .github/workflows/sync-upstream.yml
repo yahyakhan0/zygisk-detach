@@ -1,0 +1,95 @@
+name: Sync upstream
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: Create or update GitHub Release when changes are synced
+        type: boolean
+        default: true
+  schedule:
+    - cron: '0 0 * * 0' # Weekly on Sunday at 00:00 UTC
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      head_sha: ${{ steps.merge.outputs.head_sha }}
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Fetch upstream master (read-only)
+        run: |
+          set -euo pipefail
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/j-hc/zygisk-detach.git
+          git fetch --no-tags upstream master
+
+      - name: Merge upstream while preserving fork files
+        id: merge
+        run: |
+          set -euo pipefail
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "Already up to date with upstream/master."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git merge --no-commit --no-ff -X theirs upstream/master || true
+
+          if [ ! -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then
+            echo "git merge did not enter merge state; aborting."
+            exit 1
+          fi
+
+          # Restore fork-owned files/directories from HEAD (also resolves modify/delete conflicts)
+          git rm -rf --ignore-unmatch -q ksu-webui .github README.md module/module.prop update.json || true
+          git checkout HEAD -- ksu-webui/ .github/ README.md module/module.prop update.json
+          rm -rf .github/ISSUE_TEMPLATE
+
+          if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+            echo "Unresolved merge conflicts remain outside fork-owned files:"
+            git diff --name-only --diff-filter=U
+            git merge --abort
+            exit 1
+          fi
+
+          python3 .github/scripts/sync_metadata.py
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            TREE_CHANGED=false
+          else
+            TREE_CHANGED=true
+          fi
+
+          UPSTREAM_SHA=$(git rev-parse --short upstream/master)
+          UPSTREAM_VER=$(grep '^version=' module/module.prop | cut -d= -f2- | tr -d '\r')
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --no-edit -m "chore: sync upstream ($UPSTREAM_VER @ $UPSTREAM_SHA)"
+          git push origin HEAD:master
+
+          echo "changed=$TREE_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: sync
+    if: ${{ needs.sync.outputs.changed == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      create_release: ${{ github.event_name == 'schedule' || inputs.create_release == true }}
+      ref: ${{ needs.sync.outputs.head_sha }}

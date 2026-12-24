@@ -2,10 +2,7 @@
   "name": "ksu-webui",
   "version": "1.0.1",
   "author": "j-hc",
-  "dependencies": {
-    "kernelsu": "^3"
-  },
-  "devDependencies": {
-    "parcel": "^2"
+  "scripts": {
+    "build": "mkdir -p ../module/webroot && cp -f src/index.html src/miuix.css src/liquid.js ../module/webroot/"
   }
 }

@@ -1,33 +1,264 @@
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
-	<meta charset="UTF-8">
-	<meta name="viewport" content="width=device-width, initial-scale=1.0">
-	<title>Document</title>
-	<link rel="stylesheet" href="styles.css" type="text/css">
-	<script type="module" crossorigin src="index.js" type="text/javascript"></script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>zygisk-detach</title>
+<link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
+<link rel="stylesheet" href="miuix.css">
+<style>
+.lg-row{grid-template-columns:repeat(2,1fr)}
+.m-glass-nav{width:220px}
+.m-page{padding-bottom:calc(190px + var(--m-inset-bot))}
+.m-row{justify-content:flex-start;gap:12px}
+.m-row-title,.m-row-summary{overflow-wrap:anywhere}
+.apply-dock{position:fixed;right:16px;bottom:calc(100px + var(--m-inset-bot));z-index:44;zoom:var(--m-scale)}
+/* User / System sub-tabs. The highlight is a transform transition, so it never waits on the list */
+.sub{position:relative;grid-template-columns:1fr 1fr;gap:0;padding:4px;border-radius:16px;background:var(--m-card-high)}
+.sub[hidden]{display:none}
+.sub::before{content:"";position:absolute;top:4px;bottom:4px;left:4px;width:calc(50% - 4px);border-radius:12px;background:var(--m-primary-bg);transition:transform .3s cubic-bezier(.25,1.25,.4,1)}
+.sub.system::before{transform:translateX(100%)}
+.sub .m-seg-btn{position:relative;font-weight:500}
+.sub .m-seg-btn.active{background:none;color:var(--m-on-primary-bg);font-weight:700}
+/* All three lists stay built. Hidden ones keep their layout, and off-screen cards are not rendered */
+.view:not(.active){content-visibility:hidden}
+@supports not (content-visibility:hidden){.view:not(.active){display:none}}
+.view>.m-card{content-visibility:auto;contain-intrinsic-size:auto 76px}
+</style>
+<script>
+const mq = matchMedia('(prefers-color-scheme: dark)');
+(mq.onchange = () => document.documentElement.classList.toggle('m-dark', mq.matches))();
+</script>
 </head>
-
 <body>
-	<div class="card">
-		<input type="text" class="search-input" id="search" placeholder="Search">
-	</div>
+<header id="topbar" class="m-topbar"><div class="m-topbar-title">zygisk-detach</div></header>
+<main class="m-page">
+  <div class="m-large-header"><div class="m-large-title">zygisk-detach</div></div>
+  <div class="m-search-box"><input id="search" type="search" placeholder="Search apps" autocomplete="off"></div>
+  <div id="sub" class="m-seg sub" role="tablist" hidden>
+    <button id="s-user" class="m-seg-btn active" role="tab" aria-selected="true">User apps</button>
+    <button id="s-system" class="m-seg-btn" role="tab" aria-selected="false">System apps</button>
+  </div>
+  <div id="pkgList">
+    <div id="v-on" class="view active"></div>
+    <div id="v-user" class="view"></div>
+    <div id="v-system" class="view"></div>
+    <section id="empty" class="m-card m-card-pad"><div class="m-row-summary">Loading apps…</div></section>
+  </div>
+</main>
+<div class="apply-dock"><button id="apply" class="m-btn" disabled>Detach</button></div>
+<nav class="m-nav-dock"><div class="m-glass-nav">
+  <button id="t-on" class="m-nav-item active"><svg class="m-ico" viewBox="0 0 24 24"><path d="M9 12h6M10 7H7a5 5 0 0 0 0 10h3M14 7h3a5 5 0 0 1 0 10h-3M12 3v3M12 18v3"/></svg>Detached</button>
+  <button id="t-off" class="m-nav-item"><svg class="m-ico" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></svg>Not detached</button>
+</div></nav>
+<div id="ddBg" class="m-dd-bg"><div class="m-dd-menu"></div></div>
+<div id="modalBg" class="m-modal-bg"><div class="m-dialog">
+  <div class="m-dialog-title">Clear the detach list?</div>
+  <div class="m-dialog-body">Nothing is selected, so every app will be re-attached to the Play Store.</div>
+  <div class="m-dialog-actions"><button id="no" class="m-btn sec">Cancel</button><button id="yes" class="m-btn">Clear list</button></div>
+</div></div>
+<script>
+const BIN = '/data/adb/modules/zygisk-detach/detach';
+const LOG = '/data/adb/modules/zygisk-detach/webui.log';
+const VIEWS = ['on', 'user', 'system']; // Detached, then the two halves of Not detached
+const $ = id => document.getElementById(id);
+const sq = s => `'${s.replaceAll("'", `'\\''`)}'`;
+const lines = s => s.split('\n').map(x => x.trim()).filter(Boolean);
+const packages = s => new Set(lines(s).map(l => l.split(':')[1]).filter(Boolean)); // `pm list packages` output
+const toast = m => { try { ksu.toast(String(m)); } catch {} };
+let seq = 0, apps = [], saved = new Set(), picked = new Set(), hits = {};
+let onTab = true, sysTab = false, loaded = false, failed = false, sysKnown = true, ready = false, busy = false;
 
-	<div id="apps-list"></div>
+function exec(cmd) {
+  return new Promise((resolve, reject) => {
+    const cb = `_cb${Date.now()}_${seq++}`;
+    window[cb] = (errno, stdout, stderr) => { delete window[cb]; resolve({ errno, stdout, stderr }); };
+    try { ksu.exec(cmd, '{}', cb); } catch (e) { delete window[cb]; reject(e); }
+  });
+}
 
-	<div class="floating-card">
-		<button class="floating-btn" id="detach">Detach</button>
-	</div>
+// Returns stdout, or undefined after reporting and logging the failure
+async function run(cmd) {
+  let r;
+  try { r = await exec(cmd); } catch (e) { toast(e.message); return; }
+  if (r.errno == 0) return r.stdout || '';
+  toast(`Command failed: ${r.stderr}`);
+  const log = `CMD: ${cmd}\n\nSTDERR:\n${r.stderr}\n\nSTDOUT:\n${r.stdout}`;
+  exec(`echo ${sq(log)} > ${sq(LOG)}`).then(() => toast(`Full logs are saved in ${LOG}`));
+}
 
-	<template id="app-template">
-		<div class="card">
-			<div class="content">
-				<p class="name"></p>
-				<input type="checkbox" class="checkbox">
-			</div>
-		</div>
-	</template>
+async function labels(pkgs) {
+  const map = {};
+  for (let i = 0; i < pkgs.length; i += 50) {
+    await new Promise(r => setTimeout(r)); // each bridge call blocks, so let the UI draw between them
+    try {
+      for (const x of JSON.parse(ksu.getPackagesInfo(JSON.stringify(pkgs.slice(i, i + 50)))))
+        if (x?.appLabel) map[x.packageName] = x.appLabel;
+    } catch {} // names are optional: fall back to package names
+  }
+  return map;
+}
+
+const template = document.createElement('template');
+template.innerHTML = '<section class="m-card"><label class="m-row tap"><div class="m-app-icon-wrap"></div><div class="m-row-main"><div class="m-row-title"></div><div class="m-row-summary"></div><span class="m-tag"></span></div><span class="m-switch"><input type="checkbox"><span class="m-slider"></span></span></label></section>';
+
+function card(a) {
+  const el = document.importNode(template.content.firstChild, true);
+  const q = s => el.querySelector(s), wrap = q('.m-app-icon-wrap'), box = q('input'), tag = q('.m-tag');
+  q('.m-row-title').textContent = a.name;
+  q('.m-row-summary').textContent = a.pkg;
+  const letter = () => { wrap.innerHTML = '<div class="m-app-fallback"></div>'; wrap.firstChild.textContent = a.name[0].toUpperCase(); };
+  if (a.installed) {
+    const img = new Image();
+    img.loading = 'lazy'; img.decoding = 'async'; img.onerror = letter; img.src = `ksu://icon/${encodeURIComponent(a.pkg)}`;
+    wrap.append(img);
+  } else letter();
+  a.sync = () => {
+    const on = picked.has(a.pkg);
+    box.checked = on;
+    tag.textContent = on !== saved.has(a.pkg) ? (on ? 'Will detach' : 'Will re-attach') : a.installed ? '' : 'Not installed';
+    tag.style.display = tag.textContent ? '' : 'none';
+  };
+  box.onchange = () => { box.checked ? picked.add(a.pkg) : picked.delete(a.pkg); a.sync(); update(); };
+  a.el = el;
+}
+
+// One card per app, in one list. Only Apply changes which list, and only those cards move
+function place() {
+  for (const a of apps) {
+    const view = saved.has(a.pkg) ? 'on' : a.system ? 'system' : 'user';
+    if (view !== a.view) { a.view = view; a.el.remove(); }
+  }
+  const next = {}; // walking backwards keeps each list in name order
+  for (let i = apps.length - 1; i >= 0; i--) {
+    const a = apps[i];
+    if (!a.el.isConnected) $(`v-${a.view}`).insertBefore(a.el, next[a.view] || null);
+    next[a.view] = a.el;
+  }
+}
+
+function update() {
+  const n = apps.filter(a => picked.has(a.pkg) !== saved.has(a.pkg)).length;
+  $('apply').textContent = n ? `Apply ${n} change${n > 1 ? 's' : ''}` : 'Detach';
+  $('apply').disabled = !ready || busy;
+}
+
+function emptyText(view) {
+  if (failed) return 'Couldn’t load the apps, so saving is off. Reopen the WebUI to try again.';
+  if (!loaded) return 'Loading apps…';
+  if (view === 'system' && !sysKnown) return 'Couldn’t tell system apps apart, so all are listed under User apps.';
+  if (hits[view]) return '';
+  const searching = $('search').value.trim();
+  if (view === 'on') return searching ? 'No matching apps in this tab.' : 'No detached apps.';
+  if (!searching) return `Every ${view} app is detached.`;
+  const elsewhere = hits[view === 'user' ? 'system' : 'user'];
+  return `No matching ${view} apps.` + (elsewhere ? ` ${elsewhere} under ${view === 'user' ? 'System' : 'User'} apps.` : '');
+}
+
+// Switching tabs only flips classes: no list is rebuilt, filtered or re-inserted
+function show() {
+  const view = onTab ? 'on' : sysTab ? 'system' : 'user';
+  for (const v of VIEWS) $(`v-${v}`).classList.toggle('active', v === view);
+  $('sub').hidden = onTab;
+  $('sub').classList.toggle('system', sysTab);
+  for (const [id, on] of [['s-user', !sysTab], ['s-system', sysTab]]) {
+    $(id).classList.toggle('active', on);
+    $(id).setAttribute('aria-selected', on);
+  }
+  const text = emptyText(view);
+  $('empty').hidden = !text;
+  $('empty').firstElementChild.textContent = text;
+}
+
+// Search filters all three lists at once, so they are already filtered when you switch
+function filter() {
+  const q = $('search').value.trim().toLowerCase();
+  hits = { on: 0, user: 0, system: 0 };
+  for (const a of apps) {
+    a.el.hidden = !a.key.includes(q);
+    if (!a.el.hidden) hits[a.view]++;
+  }
+  show();
+}
+
+// Brings the cached lists in line with `saved`
+function refresh() {
+  place();
+  apps.forEach(a => a.sync());
+  filter();
+  update();
+}
+
+async function load() {
+  const all = await run('pm list packages');
+  const sys = all === undefined ? undefined : await run('pm list packages -s');
+  const list = all === undefined ? undefined : await run(`${BIN} list`);
+  // Saving stays off unless both reads worked, so a failed read can never wipe the list
+  if (list === undefined) { failed = true; return show(); }
+  const installed = packages(all), system = packages(sys || '');
+  sysKnown = sys !== undefined;
+  saved = new Set(lines(list));
+  picked = new Set(saved);
+  const names = await labels([...installed]);
+  // Union keeps detached apps that are no longer installed
+  apps = [...new Set([...installed, ...saved])]
+    .map(pkg => {
+      const name = names[pkg] || pkg;
+      return { pkg, name, key: `${name} ${pkg}`.toLowerCase(), installed: installed.has(pkg), system: system.has(pkg) };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || a.pkg.localeCompare(b.pkg));
+  apps.forEach(card);
+  loaded = ready = true;
+  refresh();
+  // Lay the hidden lists out once now, so even the first switch to them is quick
+  for (const v of VIEWS) $(`v-${v}`).classList.add('active');
+  $('pkgList').offsetHeight;
+  show();
+  // Fetch each list's first screenful of icons now, so they don't pop in on the first switch
+  for (const v of VIEWS) [...$(`v-${v}`).querySelectorAll('img')].slice(0, 12).forEach(img => img.loading = 'eager');
+}
+
+async function apply() {
+  busy = true; update();
+  const out = await run(picked.size ? `${BIN} detachall ${[...picked].map(sq).join(' ')}` : `${BIN} reset`);
+  if (out !== undefined) {
+    toast(out.trim() || 'Detach list cleared');
+    const list = await run(`${BIN} list`);
+    if (list === undefined) ready = false;
+    else {
+      saved = new Set(lines(list));
+      picked = new Set(saved);
+      const gone = a => !a.installed && !saved.has(a.pkg);
+      apps.filter(gone).forEach(a => a.el.remove());
+      apps = apps.filter(a => !gone(a));
+      refresh();
+    }
+  }
+  busy = false; update();
+}
+
+function setTab(on) {
+  onTab = on;
+  $('t-on').classList.toggle('active', on);
+  $('t-off').classList.toggle('active', !on);
+  scrollTo(0, 0);
+  show();
+}
+
+const setSub = system => { sysTab = system; show(); };
+const close = () => $('modalBg').classList.remove('open');
+$('t-on').onclick = () => setTab(true);
+$('t-off').onclick = () => setTab(false);
+$('s-user').onclick = () => setSub(false);
+$('s-system').onclick = () => setSub(true);
+$('search').oninput = filter;
+$('apply').onclick = () => picked.size ? apply() : $('modalBg').classList.add('open');
+$('no').onclick = close;
+$('yes').onclick = () => { close(); apply(); };
+addEventListener('scroll', () => $('topbar').classList.toggle('scrolled', scrollY > 36), { passive: true });
+try { ksu.enableInsets(true); } catch {}
+setTimeout(load, 50); // let the page paint first
+</script>
+<script src="liquid.js"></script>
 </body>
-
 </html>

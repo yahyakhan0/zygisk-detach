@@ -63,14 +63,15 @@ jobs:
             exit 1
           fi
 
-          python3 .github/scripts/sync_metadata.py
+          python3 .github/scripts/sync_metadata.py --prop-only
 
           git add -A
 
           if git diff --cached --quiet; then
-            TREE_CHANGED=false
-          else
-            TREE_CHANGED=true
+            echo "No effective changes after restoring fork-owned files; skipping commit and build."
+            git merge --abort
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
           UPSTREAM_SHA=$(git rev-parse --short upstream/master)
@@ -81,7 +82,7 @@ jobs:
           git commit --no-edit -m "chore: sync upstream ($UPSTREAM_VER @ $UPSTREAM_SHA)"
           git push origin HEAD:master
 
-          echo "changed=$TREE_CHANGED" >> "$GITHUB_OUTPUT"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:

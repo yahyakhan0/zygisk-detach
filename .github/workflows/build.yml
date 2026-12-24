@@ -6,7 +6,7 @@ on:
       create_release:
         description: Create or update GitHub Release
         type: boolean
-        default: false
+        default: true
   push:
     tags:
       - 'v*'
@@ -15,7 +15,7 @@ on:
       create_release:
         description: Create or update GitHub Release
         type: boolean
-        default: false
+        default: true
       ref:
         description: Git ref or commit SHA to check out
         type: string
